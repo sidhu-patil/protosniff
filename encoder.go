@@ -1,47 +1,24 @@
 package protosniff
 
 import (
-	"encoding/hex"
+	"encoding/binary"
+	"errors"
 	"fmt"
+	"math"
 	"sort"
 	"strconv"
 )
 
-// ─── Varint encoding ───────────────────────────────────────────────
-func encodeVarint(v uint64) []byte {
-	var buf [10]byte
-	n := 0
-	for v >= 0x80 {
-		buf[n] = byte(v&0x7F) | 0x80
-		v >>= 7
-		n++
-	}
-	buf[n] = byte(v)
-	return buf[:n+1]
-}
-
-// encodeTag encodes (fieldNumber << 3 | wireType) as a varint.
 func encodeTag(fieldNum int, wireType int) []byte {
-	return encodeVarint(uint64(fieldNum<<3 | wireType))
+	return binary.AppendUvarint(nil, uint64(fieldNum)<<3|uint64(wireType))
 }
 
-// ─── Core encoder ─────────────────────────────────────────────────
-
-// EncodeProto encodes map[string]any → raw protobuf bytes.
-//
-// Supported value types:
-//
-//	map[string]any  → nested message  (wire type 2)
-//	string          → length-delimited (wire type 2)
-//	uint64/int/float → varint          (wire type 0)
-//	[]any           → repeated field  (each element encoded separately)
 func EncodeProtoHelper(m map[string]any) ([]byte, error) {
-	// Sort keys numerically so field order is deterministic
 	keys := make([]int, 0, len(m))
 	for k := range m {
-		n, err := strconv.Atoi(k)
+		n, err := parseFieldNumber(k)
 		if err != nil {
-			return nil, fmt.Errorf("non-numeric field key %q", k)
+			return nil, err
 		}
 		keys = append(keys, n)
 	}
@@ -49,9 +26,7 @@ func EncodeProtoHelper(m map[string]any) ([]byte, error) {
 
 	var out []byte
 	for _, fieldNum := range keys {
-		key := strconv.Itoa(fieldNum)
-		val := m[key]
-		encoded, err := encodeField(fieldNum, val)
+		encoded, err := encodeField(fieldNum, m[strconv.Itoa(fieldNum)])
 		if err != nil {
 			return nil, fmt.Errorf("field %d: %w", fieldNum, err)
 		}
@@ -62,41 +37,38 @@ func EncodeProtoHelper(m map[string]any) ([]byte, error) {
 
 func encodeField(fieldNum int, val any) ([]byte, error) {
 	switch v := val.(type) {
+	case nil:
+		return lengthDelimited(fieldNum, nil), nil
+
+	case string:
+		return lengthDelimited(fieldNum, []byte(v)), nil
+
+	case []byte:
+		return lengthDelimited(fieldNum, v), nil
 
 	case map[string]any:
-		// Nested message: encode recursively, then wrap as length-delimited
 		nested, err := EncodeProtoHelper(v)
 		if err != nil {
 			return nil, err
 		}
 		return lengthDelimited(fieldNum, nested), nil
 
-	case string:
-		if v == "" {
-			// Empty string: tag + length 0
-			return lengthDelimited(fieldNum, []byte{}), nil
+	case Group:
+		nested, err := EncodeProtoHelper(v)
+		if err != nil {
+			return nil, err
 		}
-		// Try hex decode first (raw bytes stored as hex)
-		if b, err := hex.DecodeString(v); err == nil && !isPrintableASCII(v) {
-			return lengthDelimited(fieldNum, b), nil
+		out := append(encodeTag(fieldNum, wireStartGroup), nested...)
+		return append(out, encodeTag(fieldNum, wireEndGroup)...), nil
+
+	case Packed:
+		payload, err := encodePacked(v)
+		if err != nil {
+			return nil, err
 		}
-		return lengthDelimited(fieldNum, []byte(v)), nil
-
-	case uint64:
-		return append(encodeTag(fieldNum, 0), encodeVarint(v)...), nil
-
-	case int:
-		return append(encodeTag(fieldNum, 0), encodeVarint(uint64(v))...), nil
-
-	case int64:
-		return append(encodeTag(fieldNum, 0), encodeVarint(uint64(v))...), nil
-
-	case float64:
-		// JSON numbers unmarshal as float64; treat as uint64 if whole number
-		return append(encodeTag(fieldNum, 0), encodeVarint(uint64(v))...), nil
+		return lengthDelimited(fieldNum, payload), nil
 
 	case []any:
-		// Repeated field: encode each element under the same field number
 		var out []byte
 		for i, elem := range v {
 			b, err := encodeField(fieldNum, elem)
@@ -107,40 +79,95 @@ func encodeField(fieldNum int, val any) ([]byte, error) {
 		}
 		return out, nil
 
-	case nil:
-		return lengthDelimited(fieldNum, []byte{}), nil
-
 	default:
-		return nil, fmt.Errorf("unsupported type %T", val)
-	}
-}
-
-// lengthDelimited wraps payload as: tag(wire=2) + varint(len) + payload
-func lengthDelimited(fieldNum int, payload []byte) []byte {
-	tag := encodeTag(fieldNum, 2)
-	length := encodeVarint(uint64(len(payload)))
-	out := make([]byte, 0, len(tag)+len(length)+len(payload))
-	out = append(out, tag...)
-	out = append(out, length...)
-	out = append(out, payload...)
-	return out
-}
-
-// ─── gRPC LPM header ──────────────────────────────────────────────
-
-// AddGRPCHeader prepends the 5-byte gRPC Length-Prefixed Message header.
-
-// ─── Main entry point ─────────────────────────────────────────────
-
-// EncodeToGRPCHex encodes map[string]any → gRPC hex string (with 5-byte header).
-
-// ─── Helpers ──────────────────────────────────────────────────────
-
-func isPrintableASCII(s string) bool {
-	for _, c := range s {
-		if c < 0x20 || c > 0x7E {
-			return false
+		wireType, payload, err := encodeScalar(val)
+		if err != nil {
+			return nil, err
 		}
+		return append(encodeTag(fieldNum, wireType), payload...), nil
 	}
-	return true
+}
+
+func encodePacked(values Packed) ([]byte, error) {
+	var out []byte
+	first := 0
+	for i, elem := range values {
+		wireType, payload, err := encodeScalar(elem)
+		if err != nil {
+			return nil, fmt.Errorf("packed [%d]: %w", i, err)
+		}
+		if i == 0 {
+			first = wireType
+		} else if wireType != first {
+			return nil, fmt.Errorf("packed [%d]: %T does not match the other elements", i, elem)
+		}
+		out = append(out, payload...)
+	}
+	return out, nil
+}
+
+func encodeScalar(val any) (int, []byte, error) {
+	varint := func(v uint64) (int, []byte, error) {
+		return wireVarint, binary.AppendUvarint(nil, v), nil
+	}
+	fixed32 := func(v uint32) (int, []byte, error) {
+		return wireFixed32, binary.LittleEndian.AppendUint32(nil, v), nil
+	}
+	fixed64 := func(v uint64) (int, []byte, error) {
+		return wireFixed64, binary.LittleEndian.AppendUint64(nil, v), nil
+	}
+
+	switch v := val.(type) {
+	case bool:
+		if v {
+			return varint(1)
+		}
+		return varint(0)
+	case int:
+		return varint(uint64(v))
+	case int32:
+		return varint(uint64(v))
+	case int64:
+		return varint(uint64(v))
+	case uint:
+		return varint(uint64(v))
+	case uint32:
+		return varint(uint64(v))
+	case uint64:
+		return varint(v)
+	case Sint32:
+		return varint(uint64(uint32(v)<<1 ^ uint32(v>>31)))
+	case Sint64:
+		return varint(uint64(v)<<1 ^ uint64(v>>63))
+	case Fixed32:
+		return fixed32(uint32(v))
+	case Sfixed32:
+		return fixed32(uint32(v))
+	case Float:
+		return fixed32(math.Float32bits(float32(v)))
+	case float32:
+		return fixed32(math.Float32bits(v))
+	case Fixed64:
+		return fixed64(uint64(v))
+	case Sfixed64:
+		return fixed64(uint64(v))
+	case Double:
+		return fixed64(math.Float64bits(float64(v)))
+	case float64:
+		if v != math.Trunc(v) || v < -(1<<63) || v >= 1<<64 {
+			return 0, nil, errors.New("float64 is not a whole 64-bit number, use Double or Float")
+		}
+		if v < 0 {
+			return varint(uint64(int64(v)))
+		}
+		return varint(uint64(v))
+	default:
+		return 0, nil, fmt.Errorf("unsupported type %T", val)
+	}
+}
+
+func lengthDelimited(fieldNum int, payload []byte) []byte {
+	out := encodeTag(fieldNum, wireBytes)
+	out = binary.AppendUvarint(out, uint64(len(payload)))
+	return append(out, payload...)
 }

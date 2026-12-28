@@ -1,203 +1,179 @@
 # Protosniff
 
-A zero-dependency Go library for encoding and decoding raw gRPC/protobuf payloads **without a `.proto` file**.
+**Read and write any protobuf or gRPC message in Go, without a `.proto` file.**
 
-Inspect live traffic, reverse-engineer unknown payloads, or build dynamic protobuf tools — all from binary.
+[![Go Reference](https://pkg.go.dev/badge/github.com/sidhu-patil/protosniff.svg)](https://pkg.go.dev/github.com/sidhu-patil/protosniff)
+![Dependencies](https://img.shields.io/badge/dependencies-0-brightgreen)
+![Protobuf](https://img.shields.io/badge/protobuf-proto2%20%7C%20proto3-blue)
 
----
+Give it raw bytes and get back a Go map. Change what you like, then turn it back into bytes.
 
-## Features
+```
+0a05416c696365101e   →   map[1:Alice 2:30]   →   0a05416c696365101e
+```
 
-- Decode gRPC binary → `map[string]any` (no `.proto` needed)
-- Encode `map[string]any` → gRPC binary
-- Automatic gRPC 5-byte LPM header strip / add
-- Recursive nested message detection
-- Repeated field support (`[]any`)
-- Auto-resolves wire type 2 as: string → nested message → raw hex
-- Zero external dependencies
+## Why Protosniff?
 
----
+- **No schema needed.** Works on payloads you have never seen before.
+- **Every protobuf type.** Integers, floats, strings, bytes, messages, maps, groups and packed fields.
+- **Works with gRPC.** Handles message headers, gzip and streams.
+- **Edit and re-encode.** Change one field and keep the values of the rest.
+- **Built for untrusted data.** Malformed input returns an error, and nesting and decompression are limited.
+- **Zero dependencies.** Only the Go standard library.
 
-## Installation
+## Install
 
 ```bash
 go get github.com/sidhu-patil/protosniff
 ```
 
----
+Requires Go 1.26.3 or newer.
 
-## Quick Start
-
-### Decode gRPC binary → map
+## Quick start
 
 ```go
 package main
 
 import (
-    "fmt"
-    "github.com/sidhu-patil/protosniff"
+	"encoding/hex"
+	"fmt"
+	"log"
+
+	"github.com/sidhu-patil/protosniff"
 )
 
 func main() {
-    raw := []
+	raw, err := hex.DecodeString("00000000200a05416c696365101e1a150a11616c696365406578616d706c652e636f6d1001")
+	if err != nil {
+		log.Fatal(err)
+	}
 
-    decoded, err := protosniff.DecodeProto(raw)
-    if err != nil {
-        panic(err)
-    }
+	message, err := protosniff.DecodeProto(raw)
+	if err != nil {
+		log.Fatal(err)
+	}
+	fmt.Println(message)
 
-    fmt.Println(decoded)
+	message["1"] = "Bob"
+
+	encoded, err := protosniff.EncodeProto(message)
+	if err != nil {
+		log.Fatal(err)
+	}
+	fmt.Println(encoded)
 }
 ```
 
-### Encode map → gRPC binary
+Output:
+
+```
+map[1:Alice 2:30 3:map[1:alice@example.com 2:1]]
+000000001e0a03426f62101e1a150a11616c696365406578616d706c652e636f6d1001
+```
+
+The map keys are protobuf **field numbers**, because field names are never sent in the message. The gRPC header is optional when decoding.
+
+## Guide
+
+### Read a nested value
 
 ```go
-package main
-
-import (
-    "fmt"
-    "github.com/sidhu-patil/protosniff"
-)
-
-func main() {
-
-    payload := map[string]any{
-        "1": map[string]any{
-            "1": "first",
-            "2": map[string]any{
-                "3": "",
-            },
-        },
-    }
-
-    encoded, err := protosniff.EncodeProto(payload)
-    if err != nil {
-        panic(err)
-    }
-
-    fmt.Println(encoded)
-}
+email, err := protosniff.GetMapValue(message, "3", "1")
 ```
 
-### Round-trip (decode → modify → re-encode)
+### Get exact types
+
+Some types look the same in the raw bytes. For example, `true` and `1` are identical. If you know a field's type, add a hint:
 
 ```go
-decoded, _ := protosniff.DecodeProto(bytes)
-
-// Modify a field
-outer := decoded["1"].(map[string]any)
-outer["1"] = "new" 
-
-reEncoded, _ := protosniff.EncodeProto(decoded)
+message, err := protosniff.DecodeProtoWithTypes(raw, protosniff.Types{
+	"2":   protosniff.KindInt32,
+	"3.2": protosniff.KindBool,
+})
 ```
 
----
+`"3.2"` means field 2 inside field 3. Hints also unpack packed lists, and a hint that doesn't fit the data returns an error.
 
-## How It Works
+### Build a message from scratch
 
-### gRPC wire format
-
-Every gRPC message has a **5-byte Length-Prefixed Message (LPM) header** before the protobuf payload:
-
-```
-┌──────────┬──────────────────┬─────────────────────┐
-│  Byte 0  │    Bytes 1–4     │       Bytes 5+       │
-│  Compress│  Message Length  │   Protobuf payload   │
-│  flag    │  (big-endian u32)│   (encoded fields)   │
-└──────────┴──────────────────┴─────────────────────┘
-```
-
-`protosniff` strips this header on decode and re-adds it on encode automatically.
-
-### Protobuf wire types
-
-Each protobuf field is encoded as a tag + value pair. The tag encodes the field number and wire type:
-
-```
-tag = (field_number << 3) | wire_type
+```go
+encoded, err := protosniff.EncodeProto(map[string]any{
+	"1": "Alice",
+	"2": int32(30),
+	"3": protosniff.Double(1.75),
+	"4": []any{"admin", "editor"},
+	"5": protosniff.Packed{int32(1), int32(2), int32(3)},
+	"6": map[string]any{"1": "alice@example.com", "2": true},
+})
 ```
 
-| Wire Type | Meaning          | Go type returned                           |
-| --------- | ---------------- | ------------------------------------------ |
-| 0         | Varint           | `uint64`                                   |
-| 1         | 64-bit           | `uint64`                                   |
-| 2         | Length-delimited | `string` / `map[string]any` / hex `string` |
-| 5         | 32-bit           | `uint64`                                   |
+### Decode a gRPC stream
 
-### Type resolution for wire type 2
-
-When `protosniff` encounters a length-delimited field it resolves the type automatically:
-
-```
-raw bytes
-    │
-    ├── empty?              → ""  (empty string)
-    ├── valid printable UTF-8? → string
-    ├── valid protobuf?     → map[string]any  (recurse)
-    └── else                → hex string
+```go
+messages, err := protosniff.DecodeGRPCStream(raw, nil)
 ```
 
----
+Pass `Types` instead of `nil` to use hints.
 
-## Map structure
+## Functions
 
-Field numbers are used as string keys. Nested messages are nested maps. Repeated fields become `[]any`.
+| Function | What it does |
+| --- | --- |
+| `DecodeProto` | Decodes a message, with or without a gRPC header |
+| `DecodeProtoWithTypes` | Same, using your type hints |
+| `DecodeGRPCStream` | Decodes several gRPC messages in a row |
+| `DecodeProtoHelper` | Decodes raw protobuf bytes only |
+| `EncodeProto` | Encodes to a **hex string** with a gRPC header |
+| `EncodeProtoHelper` | Encodes to raw protobuf **bytes** without a header |
+| `AddGRPCHeader`, `RemoveGRPCHeader` | Add or remove the 5-byte gRPC header |
+| `GetMapValue` | Reads a nested value by field numbers |
 
-```
-Protobuf field 1  →  map key "1"
-Protobuf field 12 →  map key "12"
-Nested message    →  map[string]any
-Repeated field    →  []any
-Empty string      →  ""
-Varint            →  uint64
-```
+## Supported types
 
----
+| Protobuf | Go value | Hint | Without a hint |
+| --- | --- | --- | --- |
+| `int32`, `enum` | `int32` | `KindInt32`, `KindEnum` | `uint64` |
+| `int64` | `int64` | `KindInt64` | `uint64` |
+| `uint32` | `uint32` | `KindUint32` | `uint64` |
+| `uint64` | `uint64` | `KindUint64` | `uint64` |
+| `sint32`, `sint64` | `Sint32`, `Sint64` | `KindSint32`, `KindSint64` | `uint64` |
+| `bool` | `bool` | `KindBool` | `uint64` |
+| `fixed32`, `sfixed32` | `Fixed32`, `Sfixed32` | `KindFixed32`, `KindSfixed32` | `Fixed32` |
+| `fixed64`, `sfixed64` | `Fixed64`, `Sfixed64` | `KindFixed64`, `KindSfixed64` | `Fixed64` |
+| `float` | `Float` | `KindFloat` | `Fixed32` |
+| `double` | `Double` | `KindDouble` | `Fixed64` |
+| `string` | `string` | `KindString` | Detected |
+| `bytes` | `[]byte` | `KindBytes` | Detected |
+| message | `map[string]any` | `KindMessage` | Detected |
+| group | `Group` | `KindMessage` | `Group` |
+| repeated | `[]any` | Type of the items | `[]any` if it appears more than once |
+| packed repeated | `Packed` | Type of the items | Usually `[]byte` |
 
-## Supported value types for encoding
+A `map<k, v>` field is a repeated message with the key in field `1` and the value in field `2`.
 
-| Go type          | Encoded as                                           |
-| ---------------- | ---------------------------------------------------- |
-| `map[string]any` | Nested message (wire type 2)                         |
-| `string`         | Length-delimited bytes (wire type 2)                 |
-| `uint64`         | Varint (wire type 0)                                 |
-| `int`, `int64`   | Varint (wire type 0)                                 |
-| `float64`        | Varint (wire type 0, truncated to uint64)            |
-| `[]any`          | Repeated field (same field number, multiple entries) |
-| `nil`            | Empty length-delimited (wire type 2)                 |
+Use `Double` for a protobuf `double`. A plain Go `float64` is treated as a whole number, because that is how JSON numbers arrive.
 
----
+All protobuf versions share one wire format, so you never need to say which version a message uses.
 
-## Limitations
+## Good to know
 
-Since there is no `.proto` file, the following information is unavailable:
+- **Names are not recoverable.** Field names, enum names and default values are not in the message.
+- **Detection is a best guess.** A very short message can look like text. Add a hint when you need certainty.
+- **Fields are written in number order.** The output bytes can differ if the original used another order.
+- **Only gzip compression is supported**, up to 64 MiB after decompression.
 
-| Lost                 | Reason                                                 |
-| -------------------- | ------------------------------------------------------ |
-| Field names          | Only field numbers are in the binary                   |
-| Enum names           | Encoded as integers                                    |
-| `sint32`/`sint64`    | Indistinguishable from regular varint without schema   |
-| `fixed32`/`fixed64`  | Indistinguishable from `float`/`double` without schema |
-| `oneof` / `map<k,v>` | Look like regular fields in wire format                |
-
-For full fidelity decoding with field names, use the official [protobuf Go library](https://google.golang.org/protobuf) with a `.proto` file.
-
----
+If you have the `.proto` file, the official [Go protobuf library](https://pkg.go.dev/google.golang.org/protobuf) is the better choice.
 
 ## Use cases
 
-- **Reverse engineering** unknown gRPC APIs
-- **Traffic inspection** and manipulation (proxy, middleware)
-- **Testing** — forge or mutate gRPC payloads without regenerating stubs
-- **Debugging** — human-readable view of live gRPC traffic
-- **Dynamic clients** — call gRPC services when you only have the hex payload
-
----
+- Explore undocumented gRPC APIs you are allowed to test
+- Inspect and debug live gRPC traffic
+- Edit messages in a proxy or middleware
+- Create test payloads without generating code
 
 ## Contributing
 
-Pull requests are welcome. For major changes please open an issue first.
+Issues and pull requests are welcome. For large changes, please open an issue first.
 
 ```bash
 git clone https://github.com/sidhu-patil/protosniff
