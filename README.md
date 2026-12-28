@@ -180,3 +180,7 @@ git clone https://github.com/sidhu-patil/protosniff
 cd protosniff
 go test ./...
 ```
+
+## License
+
+[MIT](LICENSE)
